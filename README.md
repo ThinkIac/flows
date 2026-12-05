@@ -87,13 +87,18 @@ honre essa chave, portanto a garantia prática é ao menos uma vez com deduplica
   aprovação resolver — para automações com aprovação, prefira gatilho `event`
   (dispara via `emit`, não-bloqueante) e acompanhe o run por `GET /flows/runs/:id`.
 
-## Integração Tasks + Calendar + Flows (contrato de eventos, fase 1)
+## Integração Tasks + Calendar + Flows (contrato de eventos, fase 3)
 
 Tasks, Calendar e Flows conversam pelo bus com **um envelope comum** e um
 **catálogo único de eventos** (especificação v1.0, seções 3 e 7). O contrato
-vive em `lib/event-contract.js` — o mesmo texto nos três pacotes. Nenhum
-pacote chama o outro diretamente: o Flows assina os eventos e executa as
-ações pelas tools/rotas públicas do pacote dono do dado.
+vive no **kernel do Lógos** (`logos`, `vendor/packages/logos/src/kernel/
+event-envelope.ts`, ThinkIac/ThinkIac#83) — o módulo duplicado
+`lib/event-contract.js` da fase 1 foi apagado. O Flows consome o kernel
+através de `lib/kernel-events.js`, um adaptador fino que só re-exporta o
+kernel e soma a decisão de entrega do gatilho (`shouldDeliver`) e o dedupe
+contra o histórico de runs (`isDuplicateDelivery`). Nenhum pacote chama o
+outro diretamente: o Flows assina os eventos e executa as ações pelas
+tools/rotas públicas do pacote dono do dado.
 
 | Evento | Quando dispara |
 | ------ | -------------- |
@@ -102,13 +107,23 @@ ações pelas tools/rotas públicas do pacote dono do dado.
 | `flows:execution.failed` | Um flow esgotou os retries |
 
 Envelope: `{ id, name, version, occurredAt, source: { package, entityId },
-actor: { type: user\|agent\|flow, id }, correlationId, idempotencyKey, data }`.
-Horários sempre ISO 8601 com fuso. `version` só sobe em mudança
-incompatível; consumidores ignoram campos desconhecidos. `changedFields` é
-obrigatório em eventos `*.updated` — um gatilho pode declarar
-`trigger.changedFields: ['dueAt']` e só reage quando esse campo mudou.
+actor: { type: user\|flow\|system, id }, correlationId, idempotencyKey, data,
+changedFields? }` (`agent` continua aceito como tipo de ator, por
+compatibilidade). Horários sempre ISO 8601 com fuso. `version` só sobe em
+mudança incompatível; consumidores ignoram campos desconhecidos.
+`changedFields` é obrigatório em eventos `*.updated` — e vive nos dois
+lugares: em `data.changedFields` (com `previous`/`current` restritos ao que
+mudou) e espelhado no topo do envelope. Um gatilho pode declarar
+`trigger.changedFields: ['dueAt']` e só reage quando esse campo mudou. A
+validação do kernel (`validateCanonicalEvent`) é estrita — nome no catálogo
+selado, `id` com prefixo `evt_`, `correlationId` com prefixo `corr_` e
+`idempotencyKey` no formato da especificação — mas o dispatch de entrada
+não a aplica: payloads legados e emissão dupla continuam entregáveis, e
+só o reconhecimento do envelope (duck-type) e os filtros de entrega
+valem na hora de disparar.
 Anti-loop: um evento com `actor.type === 'flow'` e `actor.id` igual ao do
-flow que assina não é reentregue; todo registro criado por automação guarda
+flow que assina — ou com `data.originFlowId` igual a ele — não é reentregue;
+todo registro criado por automação guarda
 `originFlowId`, e o nó `emit` carimba ambos (mais o `correlationId` do
 disparo) quando o autor não definiu. Reentrega do mesmo evento (mesma
 `idempotencyKey`) não cria um segundo run. Cada run guarda `correlationId` e
@@ -130,7 +145,7 @@ disparo) quando o autor não definiu. Reentrega do mesmo evento (mesma
   tarefa no Tasks) e *Conclusão avisa e arquiva* (`tasks:task.completed` →
   Telegram + arquivo após 24h, via `delay` durável). Nascem **desligados**;
   quem instala revisa as configurações (variáveis soltas do template) e
-  ativa. O template bônus *Resumo diário* fica para a fase 3. Validação:
+  ativa. O template bônus *Resumo diário* fica para uma fase posterior (esta fase 3 é a migração para o contrato do kernel). Validação:
   `node --test packages/flows/test/thinkiac-integration.test.js`.
 
 Limitações conhecidas da fase 1: as tools públicas do Calendar ainda não

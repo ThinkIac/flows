@@ -26,7 +26,7 @@ const llmOptions = require('./lib/llm-options');
 const cron = require('./lib/cron');
 const templates = require('./lib/templates');
 const shapeUtil = require('./lib/shape');
-const eventContract = require('./lib/event-contract');
+const kernelEvents = require('./lib/kernel-events'); // envelope canônico do Lógos (Fase 3); lib/event-contract.js foi apagado.
 
 // ── Wiring no load (boot e cada hot-reload do módulo) ──────────────────────────
 //
@@ -92,10 +92,10 @@ function rebuildSubscriptions() {
         const current = store.getWorkflow(wf.id);
         if (!current || !current.enabled) continue;
         // Contrato ThinkIac (§3): anti-loop e filtro por changedFields.
-        if (!eventContract.shouldDeliver(current, payload).deliver) continue;
+        if (!kernelEvents.shouldDeliver(current, payload).deliver) continue;
         // Contrato ThinkIac (§7): reentrega do mesmo evento não duplica o run.
         if (payload && typeof payload === 'object' && payload.idempotencyKey
-          && eventContract.isDuplicateDelivery(store, current.id, payload.idempotencyKey)) continue;
+          && kernelEvents.isDuplicateDelivery(store, current.id, payload.idempotencyKey)) continue;
         // Absorve a interface do evento NO FLOW (não só no tap, que é memória e
         // some no reboot) — é o que permite oferecer um formulário de teste com
         // os campos certos depois de reiniciar o runtime.
@@ -457,17 +457,12 @@ function routerEventCatalog(req, res) {
   /** @register_router events @method GET */
   const discovered = tap.catalog();
   const suggestions = [
-    // Contrato ThinkIac (Tasks + Calendar + Flows), especificação v1.0 §3.
-    // Estes eventos existem no catálogo mesmo antes de qualquer pacote
-    // publicá-los — é o que permite criar um flow para eles no editor.
-    { event: 'tasks:task.created', label: 'Tarefa criada (contrato Tasks+Calendar+Flows)' },
-    { event: 'tasks:task.updated', label: 'Tarefa atualizada (contrato Tasks+Calendar+Flows)' },
-    { event: 'tasks:task.completed', label: 'Tarefa concluída (contrato Tasks+Calendar+Flows)' },
-    { event: 'tasks:task.deleted', label: 'Tarefa removida (contrato Tasks+Calendar+Flows)' },
-    { event: 'calendar:event.created', label: 'Evento criado no Calendar (contrato Tasks+Calendar+Flows)' },
-    { event: 'calendar:event.updated', label: 'Evento atualizado no Calendar (contrato Tasks+Calendar+Flows)' },
-    { event: 'calendar:event.deleted', label: 'Evento removido do Calendar (contrato Tasks+Calendar+Flows)' },
-    { event: 'flows:execution.failed', label: 'Flow esgotou as tentativas (contrato Tasks+Calendar+Flows)' },
+    // Contrato canônico do Lógos (kernel, Fase 3): o catálogo selado vem de
+    // `logos` — estes eventos existem aqui mesmo antes de qualquer pacote
+    // publicá-los, o que permite criar um flow para eles no editor.
+    ...kernelEvents.CANONICAL_EVENT_CATALOG.map((entry) => ({
+      event: entry.name, label: `${entry.description} (contrato Lógos)`,
+    })),
     { event: 'agent:tool-end', label: 'Agente terminou de usar uma ferramenta' },
     { event: 'agent:iteration-start', label: 'Início de iteração do agente' },
     { event: 'agent:llm-end', label: 'LLM respondeu' },
