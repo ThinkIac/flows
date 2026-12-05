@@ -87,6 +87,60 @@ honre essa chave, portanto a garantia prática é ao menos uma vez com deduplica
   aprovação resolver — para automações com aprovação, prefira gatilho `event`
   (dispara via `emit`, não-bloqueante) e acompanhe o run por `GET /flows/runs/:id`.
 
+## Integração Tasks + Calendar + Flows (contrato de eventos, fase 1)
+
+Tasks, Calendar e Flows conversam pelo bus com **um envelope comum** e um
+**catálogo único de eventos** (especificação v1.0, seções 3 e 7). O contrato
+vive em `lib/event-contract.js` — o mesmo texto nos três pacotes. Nenhum
+pacote chama o outro diretamente: o Flows assina os eventos e executa as
+ações pelas tools/rotas públicas do pacote dono do dado.
+
+| Evento | Quando dispara |
+| ------ | -------------- |
+| `tasks:task.created` / `updated` / `completed` / `deleted` | Ciclo de vida da tarefa |
+| `calendar:event.created` / `updated` / `deleted` | Ciclo de vida do evento |
+| `flows:execution.failed` | Um flow esgotou os retries |
+
+Envelope: `{ id, name, version, occurredAt, source: { package, entityId },
+actor: { type: user\|agent\|flow, id }, correlationId, idempotencyKey, data }`.
+Horários sempre ISO 8601 com fuso. `version` só sobe em mudança
+incompatível; consumidores ignoram campos desconhecidos. `changedFields` é
+obrigatório em eventos `*.updated` — um gatilho pode declarar
+`trigger.changedFields: ['dueAt']` e só reage quando esse campo mudou.
+Anti-loop: um evento com `actor.type === 'flow'` e `actor.id` igual ao do
+flow que assina não é reentregue; todo registro criado por automação guarda
+`originFlowId`, e o nó `emit` carimba ambos (mais o `correlationId` do
+disparo) quando o autor não definiu. Reentrega do mesmo evento (mesma
+`idempotencyKey`) não cria um segundo run. Cada run guarda `correlationId` e
+`idempotencyKey` no histórico.
+
+- **Gatilho multi-evento.** `trigger.events[]` assina vários eventos num só
+  flow (ex.: `tasks:task.created` e `tasks:task.updated`); `trigger.event`
+  segue como o primeiro, para compatibilidade.
+- **Retry do nó `tool`.** `config.retries` (0–2, padrão 0) tenta de novo com
+  espera crescente (base `config.retryDelayMs`, padrão 1000ms) — até 3
+  tentativas no total, como pede a especificação. Sem `retries`, o
+  comportamento é o histórico.
+- **Falha.** Um run com erro emite `flows:execution.failed` com `flowId`,
+  `executionId`, `error` e `correlationId`, e registra no histórico — sem
+  travar os outros assinantes. A emissão nunca quebra o registro do run.
+- **Templates importáveis** (`flows/*.flow.json`, descobertos por
+  `GET /flows/templates`): *Prazo vira foco* (`tasks:task.created/updated` →
+  bloqueio no Calendar), *Evento vira preparo* (`calendar:event.created` →
+  tarefa no Tasks) e *Conclusão avisa e arquiva* (`tasks:task.completed` →
+  Telegram + arquivo após 24h, via `delay` durável). Nascem **desligados**;
+  quem instala revisa as configurações (variáveis soltas do template) e
+  ativa. O template bônus *Resumo diário* fica para a fase 3. Validação:
+  `node --test packages/flows/test/thinkiac-integration.test.js`.
+
+Limitações conhecidas da fase 1: as tools públicas do Calendar ainda não
+expõem `kind`/`sourceTaskId` (a ligação tarefa→evento vai em tags e na
+descrição até o PR do Calendar), e o Tasks ainda não tem status arquivado
+nativo (o arquivo move a tarefa para a coluna configurada). O contrato em
+si não precisa de pacote novo: ele é pequeno e idêntico nos três repos; se
+crescer, o lar generalizado é o Scriba (que a especificação já aponta como
+dono do modelo compartilhado), não um pacote `tasks-calendar-flows`.
+
 ## API REST (`/flows`)
 
 ```

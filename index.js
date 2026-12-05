@@ -26,6 +26,7 @@ const llmOptions = require('./lib/llm-options');
 const cron = require('./lib/cron');
 const templates = require('./lib/templates');
 const shapeUtil = require('./lib/shape');
+const eventContract = require('./lib/event-contract');
 
 // ── Wiring no load (boot e cada hot-reload do módulo) ──────────────────────────
 //
@@ -62,31 +63,52 @@ function clearSubscriptions() {
   REG.offs = [];
 }
 
+// Eventos que um gatilho `event` assina: `trigger.events[]` (contrato
+// ThinkIac — um flow pode assinar created E updated) mais o `trigger.event`
+// legado, sem duplicar.
+function triggerEvents(wf) {
+  const t = wf.trigger || {};
+  if (t.type !== 'event') return [];
+  const out = [];
+  if (Array.isArray(t.events)) out.push(...t.events);
+  if (t.event) out.push(t.event);
+  return [...new Set(out.map((e) => String(e).trim()).filter(Boolean))];
+}
+
 function rebuildSubscriptions() {
   clearSubscriptions();
-  const patterns = new Set(
-    store.listWorkflows()
-      .filter((w) => w.enabled && w.trigger?.type === 'event' && w.trigger.event)
-      .map((w) => w.trigger.event)
-  );
-  for (const pattern of patterns) {
+  const byPattern = new Map();
+  for (const wf of store.listWorkflows()) {
+    if (!wf.enabled) continue;
+    for (const pattern of triggerEvents(wf)) {
+      if (!byPattern.has(pattern)) byPattern.set(pattern, []);
+      byPattern.get(pattern).push(wf);
+    }
+  }
+  for (const [pattern, subscribed] of byPattern) {
     const off = on(pattern, async (payload) => {
-      const matching = store.listWorkflows()
-        .filter((w) => w.enabled && w.trigger?.type === 'event' && w.trigger.event === pattern);
-      for (const wf of matching) {
+      for (const wf of subscribed) {
+        // O workflow pode ter sido desligado ou removido desde a inscrição.
+        const current = store.getWorkflow(wf.id);
+        if (!current || !current.enabled) continue;
+        // Contrato ThinkIac (§3): anti-loop e filtro por changedFields.
+        if (!eventContract.shouldDeliver(current, payload).deliver) continue;
+        // Contrato ThinkIac (§7): reentrega do mesmo evento não duplica o run.
+        if (payload && typeof payload === 'object' && payload.idempotencyKey
+          && eventContract.isDuplicateDelivery(store, current.id, payload.idempotencyKey)) continue;
         // Absorve a interface do evento NO FLOW (não só no tap, que é memória e
         // some no reboot) — é o que permite oferecer um formulário de teste com
         // os campos certos depois de reiniciar o runtime.
-        try { if (!wf.localAccess) store.absorbTriggerShape(wf.id, payload); } catch { /* observação nunca quebra o disparo */ }
+        try { if (!current.localAccess) store.absorbTriggerShape(current.id, payload); } catch { /* observação nunca quebra o disparo */ }
         // Eventos de entrada não podem ficar presos por waits do workflow.
         // Isso permite que mensagens seguintes sejam persistidas durante um
         // debounce, em vez de só chegarem ao Flow depois que ele responder.
-        void runner.run(wf, payload, { source: `event:${pattern}` }).catch(() => { /* isola o bus */ });
+        void runner.run(current, payload, { source: `event:${pattern}` }).catch(() => { /* isola o bus */ });
       }
     });
     if (typeof off === 'function') REG.offs.push(off);
   }
-  return patterns.size;
+  return byPattern.size;
 }
 
 rebuildSubscriptions();
@@ -435,6 +457,17 @@ function routerEventCatalog(req, res) {
   /** @register_router events @method GET */
   const discovered = tap.catalog();
   const suggestions = [
+    // Contrato ThinkIac (Tasks + Calendar + Flows), especificação v1.0 §3.
+    // Estes eventos existem no catálogo mesmo antes de qualquer pacote
+    // publicá-los — é o que permite criar um flow para eles no editor.
+    { event: 'tasks:task.created', label: 'Tarefa criada (contrato Tasks+Calendar+Flows)' },
+    { event: 'tasks:task.updated', label: 'Tarefa atualizada (contrato Tasks+Calendar+Flows)' },
+    { event: 'tasks:task.completed', label: 'Tarefa concluída (contrato Tasks+Calendar+Flows)' },
+    { event: 'tasks:task.deleted', label: 'Tarefa removida (contrato Tasks+Calendar+Flows)' },
+    { event: 'calendar:event.created', label: 'Evento criado no Calendar (contrato Tasks+Calendar+Flows)' },
+    { event: 'calendar:event.updated', label: 'Evento atualizado no Calendar (contrato Tasks+Calendar+Flows)' },
+    { event: 'calendar:event.deleted', label: 'Evento removido do Calendar (contrato Tasks+Calendar+Flows)' },
+    { event: 'flows:execution.failed', label: 'Flow esgotou as tentativas (contrato Tasks+Calendar+Flows)' },
     { event: 'agent:tool-end', label: 'Agente terminou de usar uma ferramenta' },
     { event: 'agent:iteration-start', label: 'Início de iteração do agente' },
     { event: 'agent:llm-end', label: 'LLM respondeu' },
@@ -679,5 +712,6 @@ module.exports = {
   flows_replay,
   // internos (testes)
   rebuildSubscriptions,
+  triggerEvents,
   onWorkflowsChanged,
 };
