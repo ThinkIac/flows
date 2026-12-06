@@ -91,6 +91,28 @@
       ],
       "maxRetries": 3,
       "timeout": 15000
+    },
+    "provides": {
+      "events": [
+        "flows:execution.failed"
+      ],
+      "eventSchemas": {
+        "flows:execution.failed": {
+          "schemaVersion": 1,
+          "semantic": "signal",
+          "dataClassification": "internal",
+          "payloadSchema": {
+            "type": "object",
+            "required": ["flowId", "executionId", "error", "correlationId"],
+            "properties": {
+              "flowId": {},
+              "executionId": {},
+              "error": {},
+              "correlationId": {}
+            }
+          }
+        }
+      }
     }
   }
 }
