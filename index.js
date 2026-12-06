@@ -457,11 +457,12 @@ function routerEventCatalog(req, res) {
   /** @register_router events @method GET */
   const discovered = tap.catalog();
   const suggestions = [
-    // Contrato canônico do Lógos (kernel, Fase 3): o catálogo selado vem de
-    // `logos` — estes eventos existem aqui mesmo antes de qualquer pacote
-    // publicá-los, o que permite criar um flow para eles no editor.
-    ...kernelEvents.CANONICAL_EVENT_CATALOG.map((entry) => ({
-      event: entry.name, label: `${entry.description} (contrato Lógos)`,
+    // Contrato canônico do Lógos (kernel, Fase 3): o catálogo do perfil vem
+    // de `logos` via o adaptador (`getEventCatalog`) — estes eventos existem
+    // aqui quando os pacotes que os declaram estão instalados, o que permite
+    // criar um flow para eles no editor. Sem o pacote, sem o evento.
+    ...kernelEvents.getEventCatalog().entries().map((entry) => ({
+      event: entry.name, label: `${entry.description || entry.name} (contrato Lógos)`,
     })),
     { event: 'agent:tool-end', label: 'Agente terminou de usar uma ferramenta' },
     { event: 'agent:iteration-start', label: 'Início de iteração do agente' },

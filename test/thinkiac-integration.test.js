@@ -76,11 +76,13 @@ test('catálogo do kernel tem os 8 eventos da especificação com o payload mín
     'calendar:event.deleted': ['eventId', 'title'],
     'flows:execution.failed': ['flowId', 'executionId', 'error', 'correlationId'],
   };
-  // O catálogo é o do kernel (array selado); o adaptador só o deriva.
-  assert.equal(kernel.CANONICAL_EVENT_CATALOG.length, 8);
-  assert.equal(contract.CANONICAL_EVENT_CATALOG, kernel.CANONICAL_EVENT_CATALOG);
+  // O catálogo é o do perfil (montado no boot a partir dos manifestos dos
+  // pacotes instalados); o adaptador só o deriva, ao vivo.
+  const entries = kernel.getEventCatalog().entries();
+  assert.equal(entries.length, 8);
+  assert.equal(contract.getEventCatalog(), kernel.getEventCatalog());
   for (const [name, fields] of Object.entries(expected)) {
-    const entry = kernel.CANONICAL_EVENT_CATALOG.find((e) => e.name === name);
+    const entry = entries.find((e) => e.name === name);
     assert.ok(entry, `evento ausente no kernel: ${name}`);
     assert.ok(contract.isKnownEvent(name), `evento ausente: ${name}`);
     for (const field of fields) {
@@ -89,6 +91,40 @@ test('catálogo do kernel tem os 8 eventos da especificação com o payload mín
     }
   }
   assert.equal(Object.keys(contract.EVENT_CATALOG).length, 8);
+  // catalogEntryFor resolve a partir do catálogo do perfil.
+  assert.equal(kernel.catalogEntryFor('tasks:task.created').name, 'tasks:task.created');
+  assert.equal(kernel.catalogEntryFor('tasks:task.archived'), null);
+  assert.equal(contract.catalogEntryFor('calendar:event.created').name, 'calendar:event.created');
+});
+
+test('EVENT_CATALOG acompanha o catálogo do perfil (visão viva, não instantâneo)', (t) => {
+  // Prova que o adaptador deriva do catálogo do kernel a cada acesso: um
+  // perfil sem Calendar não tem calendar:event.* no adaptador, e o perfil
+  // completo volta ao final. Pula quando o `logos` do ambiente não expõe
+  // o registro explícito (o kernel real expõe; ver #83).
+  if (typeof kernel.resetEventCatalog !== 'function' || typeof kernel.registerDomainEvents !== 'function') {
+    t.skip('logos sem registerDomainEvents/resetEventCatalog neste ambiente');
+    return;
+  }
+  const saved = kernel.getEventCatalog().entries();
+  try {
+    kernel.resetEventCatalog();
+    kernel.registerDomainEvents('tasks', [
+      { name: 'tasks:task.created', entity: 'task', action: 'created', legacy: 'tasks:created', data: ['taskId', 'title', 'status', 'dueAt', 'assigneeId', 'projectId'], description: 'Tarefa criada' },
+    ]);
+    assert.equal(Object.keys(contract.EVENT_CATALOG).length, 1);
+    assert.equal(contract.EVENT_CATALOG['tasks:task.created'].data.includes('taskId'), true);
+    assert.equal(contract.isKnownEvent('calendar:event.created'), false);
+    assert.equal(contract.isKnownEvent('tasks:task.created'), true);
+  } finally {
+    // Restaura o perfil completo para os testes seguintes.
+    kernel.resetEventCatalog();
+    for (const entry of saved) {
+      kernel.registerDomainEvents(entry.package, [{ ...entry }]);
+    }
+  }
+  assert.equal(Object.keys(contract.EVENT_CATALOG).length, 8);
+  assert.equal(contract.isKnownEvent('calendar:event.created'), true);
 });
 
 test('adaptador re-exporta o kernel (não duplica o contrato)', () => {
@@ -97,6 +133,8 @@ test('adaptador re-exporta o kernel (não duplica o contrato)', () => {
   assert.equal(contract.buildExecutionFailedEvent, kernel.buildExecutionFailedEvent);
   assert.equal(contract.buildCanonicalEvent, kernel.buildCanonicalEvent);
   assert.equal(contract.LEGACY_EVENT_NAMES, kernel.LEGACY_EVENT_NAMES);
+  assert.equal(contract.getEventCatalog, kernel.getEventCatalog);
+  assert.equal(contract.EventCatalog, kernel.EventCatalog);
   assert.equal(contract.EVENT_ENVELOPE_VERSION, 1);
 });
 
