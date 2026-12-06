@@ -1,20 +1,26 @@
 'use strict';
 
-// Contrato ThinkIac (Tasks + Calendar + Flows), especificação v1.0 — fase 1.
-// Cobre: envelope + catálogo (lib/event-contract.js), gatilho por evento com
-// anti-loop / changedFields / deduplicação (index.js), retry do nó tool e
-// emissão de flows:execution.failed (lib/graph-engine.js), e os três templates
-// importáveis em flows/*.flow.json (desligados por padrão).
+// Contrato ThinkIac (Tasks + Calendar + Flows), especificação v1.0 — fase 3.
+// O contrato vive no kernel do Lógos (`logos`, ThinkIac/ThinkIac#83) e o
+// Flows o consome via lib/kernel-events.js (adaptador fino que re-exporta o
+// kernel; lib/event-contract.js foi apagado). Cobre: envelope + catálogo do
+// kernel, gatilho por evento com anti-loop / changedFields / deduplicação
+// (index.js), retry do nó tool e emissão de flows:execution.failed
+// (lib/graph-engine.js), e os três templates importáveis em
+// flows/*.flow.json (desligados por padrão).
 //
 // Rodar: node --test packages/flows/test/thinkiac-integration.test.js
 // (a partir da raiz do monorepo — templates.list varre packages/ atrás de
 // *.flow.json, e o teste de dispatch exige um stub do módulo `logos` em
 // node_modules/logos, fornecido pelo ambiente de teste do monorepo).
+// O `logos` aqui precisa ser o kernel com o envelope canônico (#83): sem
+// ele, lib/kernel-events.js falha no carregamento com mensagem explícita.
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const store = require('../lib/store');
-const contract = require('../lib/event-contract');
+const contract = require('../lib/kernel-events');
+const kernel = require('logos');
 const templates = require('../lib/templates');
 const { runWorkflow, resumeWorkflow } = require('../lib/graph-engine');
 
@@ -59,7 +65,7 @@ function memoryStore(t) {
 
 // ── Contrato: catálogo e envelope ─────────────────────────────────────────────
 
-test('catálogo tem os 8 eventos da especificação com o payload mínimo', () => {
+test('catálogo do kernel tem os 8 eventos da especificação com o payload mínimo', () => {
   const expected = {
     'tasks:task.created': ['taskId', 'title', 'status', 'dueAt', 'assigneeId', 'projectId'],
     'tasks:task.updated': ['taskId', 'changedFields', 'previous', 'current'],
@@ -70,25 +76,115 @@ test('catálogo tem os 8 eventos da especificação com o payload mínimo', () =
     'calendar:event.deleted': ['eventId', 'title'],
     'flows:execution.failed': ['flowId', 'executionId', 'error', 'correlationId'],
   };
+  // O catálogo é o do perfil (montado no boot a partir dos manifestos dos
+  // pacotes instalados); o adaptador só o deriva, ao vivo.
+  const entries = kernel.getEventCatalog().entries();
+  assert.equal(entries.length, 8);
+  assert.equal(contract.getEventCatalog(), kernel.getEventCatalog());
   for (const [name, fields] of Object.entries(expected)) {
+    const entry = entries.find((e) => e.name === name);
+    assert.ok(entry, `evento ausente no kernel: ${name}`);
     assert.ok(contract.isKnownEvent(name), `evento ausente: ${name}`);
     for (const field of fields) {
-      assert.ok(contract.EVENT_CATALOG[name].data.includes(field), `${name}: campo mínimo ausente: ${field}`);
+      assert.ok(entry.data.includes(field), `${name}: campo mínimo ausente: ${field}`);
+      assert.ok(contract.EVENT_CATALOG[name].data.includes(field), `${name}: campo mínimo ausente no adaptador: ${field}`);
     }
   }
   assert.equal(Object.keys(contract.EVENT_CATALOG).length, 8);
+  // catalogEntryFor resolve a partir do catálogo do perfil.
+  assert.equal(kernel.catalogEntryFor('tasks:task.created').name, 'tasks:task.created');
+  assert.equal(kernel.catalogEntryFor('tasks:task.archived'), null);
+  assert.equal(contract.catalogEntryFor('calendar:event.created').name, 'calendar:event.created');
+});
+
+test('EVENT_CATALOG acompanha o catálogo do perfil (visão viva, não instantâneo)', (t) => {
+  // Prova que o adaptador deriva do catálogo do kernel a cada acesso: um
+  // perfil sem Calendar não tem calendar:event.* no adaptador, e o perfil
+  // completo volta ao final. Pula quando o `logos` do ambiente não expõe
+  // o registro explícito (o kernel real expõe; ver #83).
+  if (typeof kernel.resetEventCatalog !== 'function' || typeof kernel.registerDomainEvents !== 'function') {
+    t.skip('logos sem registerDomainEvents/resetEventCatalog neste ambiente');
+    return;
+  }
+  const saved = kernel.getEventCatalog().entries();
+  try {
+    kernel.resetEventCatalog();
+    kernel.registerDomainEvents('tasks', [
+      { name: 'tasks:task.created', entity: 'task', action: 'created', legacy: 'tasks:created', data: ['taskId', 'title', 'status', 'dueAt', 'assigneeId', 'projectId'], description: 'Tarefa criada' },
+    ]);
+    assert.equal(Object.keys(contract.EVENT_CATALOG).length, 1);
+    assert.equal(contract.EVENT_CATALOG['tasks:task.created'].data.includes('taskId'), true);
+    assert.equal(contract.isKnownEvent('calendar:event.created'), false);
+    assert.equal(contract.isKnownEvent('tasks:task.created'), true);
+  } finally {
+    // Restaura o perfil completo para os testes seguintes.
+    kernel.resetEventCatalog();
+    for (const entry of saved) {
+      kernel.registerDomainEvents(entry.package, [{ ...entry }]);
+    }
+  }
+  assert.equal(Object.keys(contract.EVENT_CATALOG).length, 8);
+  assert.equal(contract.isKnownEvent('calendar:event.created'), true);
+});
+
+test('adaptador re-exporta o kernel (não duplica o contrato)', () => {
+  assert.equal(contract.validateCanonicalEvent, kernel.validateCanonicalEvent);
+  assert.equal(contract.isCanonicalEnvelope, kernel.isCanonicalEnvelope);
+  assert.equal(contract.buildExecutionFailedEvent, kernel.buildExecutionFailedEvent);
+  assert.equal(contract.buildCanonicalEvent, kernel.buildCanonicalEvent);
+  assert.equal(contract.LEGACY_EVENT_NAMES, kernel.LEGACY_EVENT_NAMES);
+  assert.equal(contract.getEventCatalog, kernel.getEventCatalog);
+  assert.equal(contract.EventCatalog, kernel.EventCatalog);
+  assert.equal(contract.EVENT_ENVELOPE_VERSION, 1);
 });
 
 test('envelope válido passa; payload legado não é envelope mas continua entregável', () => {
+  assert.equal(kernel.isCanonicalEnvelope(envelope()), true);
   assert.equal(contract.isEnvelope(envelope()), true);
+  assert.deepEqual(kernel.validateCanonicalEvent(envelope()).errors, []);
   assert.deepEqual(contract.validateEnvelope(envelope()).errors, []);
   assert.equal(contract.isEnvelope({ title: 'x', dueDate: '2026-12-06' }), false);
   assert.ok(contract.validateEnvelope({ name: 'tasks:task.created' }).errors.length > 0);
-  // Nome fora do catálogo não invalida o envelope (compatibilidade futura).
+  // Nome fora do catálogo: o duck-type ainda o reconhece como envelope
+  // (compatibilidade futura), mas a validação estrita do kernel o rejeita.
   assert.equal(contract.isEnvelope(envelope({ name: 'tasks:task.archived' })), true);
+  assert.ok(contract.validateEnvelope(envelope({ name: 'tasks:task.archived' })).errors.length > 0);
   // Nomes antigos mapeiam para o canônico (referência de migração).
   assert.equal(contract.canonicalName('tasks:created'), 'tasks:task.created');
   assert.equal(contract.canonicalName('calendar:created'), 'calendar:event.created');
+  assert.equal(kernel.canonicalNameForLegacy('tasks:created'), 'tasks:task.created');
+  assert.equal(kernel.canonicalNameForLegacy('tasks:task.created'), null);
+  assert.equal(contract.canonicalName('tasks:task.created'), 'tasks:task.created');
+});
+
+test('kernel: builder monta *.updated com changedFields e rejeita updated sem mudança', () => {
+  const updated = kernel.buildCanonicalEvent({
+    name: 'tasks:task.updated',
+    entityId: 'task_123',
+    data: { taskId: 'task_123' },
+    before: { dueAt: '2026-12-06T15:00:00-03:00', title: 'Escrever relatório' },
+    after: { dueAt: '2026-12-07T10:00:00-03:00', title: 'Escrever relatório' },
+  });
+  assert.deepEqual(updated.changedFields, ['dueAt']);
+  assert.deepEqual(updated.data.changedFields, ['dueAt']);
+  assert.deepEqual(updated.data.previous, { dueAt: '2026-12-06T15:00:00-03:00' });
+  assert.deepEqual(updated.data.current, { dueAt: '2026-12-07T10:00:00-03:00' });
+  assert.deepEqual(kernel.validateCanonicalEvent(updated).errors, []);
+  assert.throws(
+    () => kernel.buildCanonicalEvent({
+      name: 'tasks:task.updated', entityId: 'task_123', data: { taskId: 'task_123' },
+      before: { dueAt: '2026-12-06T15:00:00-03:00' },
+      after: { dueAt: '2026-12-06T15:00:00-03:00' },
+    }),
+    /sem mudança no modelo compartilhado/,
+  );
+  // updated sem changedFields não valida no kernel.
+  const noChanged = envelope({
+    name: 'tasks:task.updated',
+    idempotencyKey: 'tasks:task_123:updated:1',
+    data: { taskId: 'task_123', changedFields: [], previous: {}, current: {} },
+  });
+  assert.ok(kernel.validateCanonicalEvent(noChanged).errors.length > 0);
 });
 
 test('shouldDeliver: anti-loop, changedFields e passthrough legado', () => {
@@ -100,6 +196,10 @@ test('shouldDeliver: anti-loop, changedFields e passthrough legado', () => {
   // Anti-loop: evento emitido pelo próprio flow não volta para ele.
   const loop = envelope({ actor: { type: 'flow', id: 'wf_1' } });
   assert.equal(contract.shouldDeliver(wf, loop).deliver, false);
+  // Anti-loop também via data.originFlowId (predicado do kernel).
+  const loopOrigin = envelope({ data: { originFlowId: 'wf_1' } });
+  assert.equal(contract.shouldDeliver(wf, loopOrigin).deliver, false);
+  assert.equal(contract.shouldDeliver(wf, envelope({ data: { originFlowId: 'wf_2' } })).deliver, true);
   // Outro flow, ou ator usuário/agente: entrega.
   assert.equal(contract.shouldDeliver(wf, envelope({ actor: { type: 'flow', id: 'wf_2' } })).deliver, true);
   assert.equal(contract.shouldDeliver(wf, envelope()).deliver, true);
@@ -129,7 +229,7 @@ test('isDuplicateDelivery detecta reentrega pela idempotencyKey', (t) => {
   assert.equal(contract.isDuplicateDelivery(store, 'wf_outro', 'tasks:task_123:created:1'), false);
 });
 
-test('buildFailedEnvelope monta o evento flows:execution.failed do catálogo', () => {
+test('buildFailedEnvelope monta o evento flows:execution.failed do catálogo do kernel', () => {
   const env = contract.buildFailedEnvelope({
     flowId: 'wf_1', executionId: 'run_9', error: 'tool falhou', correlationId: 'corr_1',
   });
@@ -142,6 +242,15 @@ test('buildFailedEnvelope monta o evento flows:execution.failed do catálogo', (
   assert.equal(env.idempotencyKey, 'flows:wf_1:failed:run_9');
   assert.deepEqual(env.data, { flowId: 'wf_1', executionId: 'run_9', error: 'tool falhou', correlationId: 'corr_1' });
   assert.equal(contract.isEnvelope(env), true);
+  // O envelope montado pelo kernel passa na validação estrita do kernel.
+  assert.deepEqual(kernel.validateCanonicalEvent(env).errors, []);
+  // O builder do kernel monta o mesmo evento (o alias só preserva o nome da Fase 1).
+  const direct = kernel.buildExecutionFailedEvent({
+    flowId: 'wf_1', executionId: 'run_9', error: 'tool falhou', correlationId: 'corr_1',
+  });
+  assert.equal(direct.name, env.name);
+  assert.equal(direct.idempotencyKey, env.idempotencyKey);
+  assert.deepEqual(direct.data, env.data);
 });
 
 test('normalizeTrigger preserva events[] e changedFields do gatilho', () => {
